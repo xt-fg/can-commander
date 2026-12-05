@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+sdk/*.dll
+sdk/*.lib
+sdk/*.sys
+dist/
+build/
+artifacts/

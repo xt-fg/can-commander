@@ -1,0 +1,114 @@
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from can_tool.models import Command
+from can_tool.storage import read_document, write_document
+from can_tool.ui import MainWindow
+
+
+class UITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.window = MainWindow(Path(self.directory.name))
+        self.window.show()
+        self.app.processEvents()
+
+    def tearDown(self):
+        self.window.close()
+        self.app.processEvents()
+        self.directory.cleanup()
+
+    def wait_until(self, condition, timeout=3):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if condition():
+                return
+            QTest.qWait(10)
+        self.fail("Qt condition timed out")
+
+    def connect_simulation(self):
+        self.window.connect_button.click()
+        self.wait_until(lambda: self.window._connected)
+
+    def test_individual_button_and_note_persistence_after_reopening(self):
+        window = self.window
+        window.table.item(0, 1).setText("查询温度")
+        window.table.item(0, 5).setText("返回单位为 0.1 摄氏度")
+        window.table.item(1, 2).setText("1ABCDE")
+        window.table.cellWidget(1, 3).setCurrentIndex(1)
+        self.connect_simulation()
+        window.table.cellWidget(1, 7).click()
+        self.wait_until(lambda: window.tx_count == 1 and window.rx_count == 1)
+        tx = next(row for row in range(window.logs.rowCount()) if window.logs.item(row, 1).text() == "TX")
+        self.assertEqual(window.logs.item(tx, 2).text(), "001ABCDE")
+        window.close()
+        self.window = MainWindow(Path(self.directory.name))
+        self.assertEqual(self.window.command(0).name, "查询温度")
+        self.assertEqual(self.window.command(0).note, "返回单位为 0.1 摄氏度")
+        self.assertTrue(self.window.command(1).extended)
+        self.assertFalse(self.window._connected)
+
+    def test_batch_prevalidation_and_periodic_stops_on_edit_and_disconnect(self):
+        window = self.window
+        self.connect_simulation()
+        window.table.item(1, 0).setCheckState(Qt.CheckState.Checked)
+        window.table.item(1, 4).setText("0")
+        with patch.object(QMessageBox, "warning") as warning:
+            window.batch_button.click()
+            warning.assert_called_once()
+        self.app.processEvents()
+        self.assertEqual(window.tx_count, 0)
+        window.table.item(1, 4).setText("01")
+        window.table.item(0, 6).setText("20")
+        window.table.item(1, 6).setText("30")
+        window.periodic_button.click()
+        self.wait_until(lambda: window.tx_count >= 4)
+        window.table.item(0, 5).setText("编辑时停止周期")
+        self.assertFalse(window.periodic_timer.isActive())
+        window.periodic_button.click()
+        self.assertTrue(window.periodic_timer.isActive())
+        window.connect_button.click()
+        self.wait_until(lambda: not window._connected)
+        self.assertFalse(window.periodic_timer.isActive())
+
+    def test_import_backup_and_export_with_unicode(self):
+        window = self.window
+        path = Path(self.directory.name) / "import.json"
+        write_document(path, [Command(name="导入：电机状态", note="轴二", extended=True)], {})
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            window.import_commands()
+        self.assertEqual(window.table.rowCount(), 1)
+        self.assertEqual(window.command(0).note, "轴二")
+        backup = read_document(Path(self.directory.name) / "commands.before-import.json")
+        self.assertEqual(len(backup[0]), 2)
+        export = Path(self.directory.name) / "export.json"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(export), "")):
+            window.export_commands()
+        self.assertEqual(read_document(export)[0], window.commands())
+
+    def test_corrupt_startup_document_is_not_overwritten(self):
+        self.window.close()
+        path = Path(self.directory.name) / "commands.json"
+        path.write_text("{broken", encoding="utf-8")
+        with patch.object(QMessageBox, "warning"):
+            self.window = MainWindow(Path(self.directory.name))
+            self.app.processEvents()
+        self.assertTrue(self.window._save_blocked)
+        self.window.add_command()
+        self.window.save()
+        self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
