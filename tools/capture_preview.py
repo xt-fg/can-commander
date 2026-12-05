@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as directory:
         window.table.cellWidget(0, 7).click()
 
     def capture():
-        output = Path(__file__).resolve().parent.parent / "artifacts" / "preview.png"
+        output = Path(__file__).resolve().parent.parent / "assets" / "preview.png"
         output.parent.mkdir(exist_ok=True)
         if not window.grab().save(str(output)):
             raise RuntimeError("Could not save preview")
