@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .models import Command
+from .sdk_paths import default_dll_path
 from .storage import read_document, write_document
 from .worker import CANWorker
 
@@ -120,8 +121,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(connection)
         sdk = QHBoxLayout()
         sdk.addWidget(QLabel("厂家 SDK"))
-        self.dll_path = QLineEdit(str(Path(__file__).resolve().parent.parent / "sdk" / "ControlCAN.dll"))
-        self.dll_path.setPlaceholderText("选择与 Python 位数一致的 ControlCAN.dll")
+        self.dll_path = QLineEdit(default_dll_path())
+        self.dll_path.setPlaceholderText("选择厂家 ControlCAN.dll（自动适配 32 / 64 位）")
         sdk.addWidget(self.dll_path)
         self.browse_button = self.button("选择 DLL", self.browse_dll, sdk)
         layout.addLayout(sdk)
@@ -219,7 +220,10 @@ class MainWindow(QMainWindow):
         if baud_index >= 0:
             self.baudrate.setCurrentIndex(baud_index)
         if isinstance(settings.get("dll_path"), str):
-            self.dll_path.setText(settings["dll_path"])
+            saved_path = settings["dll_path"]
+            old_default = Path(__file__).resolve().parent.parent / "sdk" / "ControlCAN.dll"
+            if saved_path and (Path(saved_path).is_file() or Path(saved_path) != old_default):
+                self.dll_path.setText(saved_path)
 
     def populate(self, commands):
         previous = self._loading

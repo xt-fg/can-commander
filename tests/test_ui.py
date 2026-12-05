@@ -12,6 +12,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from can_tool.models import Command
+from can_tool.bridge import BridgeBackend
+from can_tool.sdk_paths import PYTHON32
 from can_tool.storage import read_document, write_document
 from can_tool.ui import MainWindow
 
@@ -112,3 +114,24 @@ class UITests(unittest.TestCase):
         self.window.add_command()
         self.window.save()
         self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+
+    @unittest.skipUnless(os.name == "nt" and PYTHON32.is_file(), "Requires 32-bit helper runtime")
+    def test_ui_buttons_use_32_bit_process_and_disconnect_cleans_up(self):
+        backend = BridgeBackend(simulation=True)
+        window = self.window
+        window.backend.setCurrentIndex(1)
+        with patch("can_tool.worker.create_backend", return_value=backend):
+            window.connect_button.click()
+            self.wait_until(lambda: window._connected)
+        self.assertIn("32 位通信进程", window.connection_status.text())
+        process = backend.process
+        window.table.cellWidget(0, 7).click()
+        self.wait_until(lambda: window.tx_count == 1 and window.rx_count == 1)
+        window.table.item(0, 6).setText("30")
+        window.periodic_button.click()
+        self.wait_until(lambda: window.tx_count >= 3)
+        window.connect_button.click()
+        self.wait_until(lambda: not window._connected)
+        self.assertFalse(window.periodic_timer.isActive())
+        self.assertIsNone(backend.process)
+        self.assertIsNotNone(process.poll())

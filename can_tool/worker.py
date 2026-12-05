@@ -2,7 +2,8 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
-from .backends import ControlCANBackend, SimulatedBackend
+from .backends import create_backend
+from .bridge import BridgeBackend
 
 
 class CANWorker(QObject):
@@ -20,8 +21,8 @@ class CANWorker(QObject):
     def connect_device(self, options):
         if self.backend is not None:
             return
-        backend = SimulatedBackend() if options["backend"] == "simulation" else ControlCANBackend()
         try:
+            backend = create_backend(options)
             backend.connect(options)
             self.backend = backend
             if self.timer is None:
@@ -30,6 +31,8 @@ class CANWorker(QObject):
                 self.timer.timeout.connect(self.poll)
             self.timer.start()
             label = "模拟设备（发送后回显）" if options["backend"] == "simulation" else f"CANalyst-II / CAN{options['channel'] + 1}"
+            if isinstance(backend, BridgeBackend):
+                label += "（32 位通信进程）"
             self.connection_changed.emit(True, label)
         except Exception as exc:
             self.connection_changed.emit(False, str(exc))

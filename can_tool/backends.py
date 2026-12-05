@@ -31,13 +31,8 @@ class ControlCANBackend:
         self.device_index = 0
         self.channel = 0
 
-    def connect(self, options):
-        self.device_index = int(options["device_index"])
-        self.channel = int(options["channel"])
-        baudrate = int(options["baudrate"])
-        if baudrate not in TIMINGS:
-            raise ValueError("不支持的波特率")
-        path = Path(options["dll_path"]).expanduser().resolve()
+    def load_library(self, dll_path):
+        path = Path(dll_path).expanduser().resolve()
         if self._dll_loader is None:
             if os.name != "nt":
                 raise RuntimeError("ControlCAN.dll 后端只支持 Windows，请选择模拟设备")
@@ -59,6 +54,22 @@ class ControlCANBackend:
                 function = getattr(self._dll, name)
                 function.argtypes = args
                 function.restype = DWORD
+        except Exception as exc:
+            self.close()
+            if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 193:
+                raise RuntimeError("DLL 位数不匹配：Python 与 ControlCAN.dll 必须同为 32 位或 64 位") from exc
+            raise
+
+    def connect(self, options):
+        self.device_index = int(options["device_index"])
+        self.channel = int(options["channel"])
+        baudrate = int(options["baudrate"])
+        if baudrate not in TIMINGS:
+            raise ValueError("不支持的波特率")
+        if self.channel not in (0, 1) or not 0 <= self.device_index <= 31:
+            raise ValueError("设备索引或通道超出范围")
+        try:
+            self.load_library(options["dll_path"])
             if self._dll.VCI_OpenDevice(DEVICE_TYPE, self.device_index, 0) != 1:
                 raise RuntimeError("打开 CANalyst-II 失败，请检查驱动、设备索引及设备是否被占用")
             self._opened = True
@@ -68,10 +79,8 @@ class ControlCANBackend:
                 raise RuntimeError("初始化 CAN 通道失败")
             if self._dll.VCI_StartCAN(DEVICE_TYPE, self.device_index, self.channel) != 1:
                 raise RuntimeError("启动 CAN 通道失败")
-        except Exception as exc:
+        except Exception:
             self.close()
-            if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 193:
-                raise RuntimeError("DLL 位数不匹配：Python 与 ControlCAN.dll 必须同为 32 位或 64 位") from exc
             raise
 
     def send(self, frame):
@@ -126,3 +135,21 @@ class SimulatedBackend:
 
     def close(self):
         self.pending.clear()
+
+
+def create_backend(options):
+    if options["backend"] == "simulation":
+        return SimulatedBackend()
+    if os.name != "nt":
+        raise RuntimeError("ControlCAN.dll 后端只支持 Windows，请选择模拟设备")
+    from .sdk_paths import dll_architecture
+    try:
+        bits = dll_architecture(options["dll_path"])
+    except OSError as exc:
+        raise RuntimeError("找不到厂家 DLL，请检查 SDK 路径") from exc
+    if bits == 32 and ctypes.sizeof(ctypes.c_void_p) == 8:
+        from .bridge import BridgeBackend
+        return BridgeBackend()
+    if bits != ctypes.sizeof(ctypes.c_void_p) * 8:
+        raise RuntimeError("当前 Python 与 DLL 位数不兼容")
+    return ControlCANBackend()
