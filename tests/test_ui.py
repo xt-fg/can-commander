@@ -7,7 +7,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QMimeData, QPointF, Qt
+from PySide6.QtGui import QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
@@ -64,6 +65,46 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.window.command(0).note, "返回单位为 0.1 摄氏度")
         self.assertTrue(self.window.command(1).extended)
         self.assertFalse(self.window._connected)
+
+    def test_drag_reorders_complete_commands_and_persists(self):
+        window = self.window
+        window.populate([
+            Command(name="第一条", can_id="101", data="01", note="甲", extended=True, enabled=False, period_ms="20"),
+            Command(name="第二条", can_id="102", data="02", note="乙", period_ms="30"),
+            Command(name="第三条", can_id="103", data="03", note="丙", period_ms="40"),
+        ])
+        target = window.table.visualRect(window.table.model().index(2, 1)).center()
+        event = QDropEvent(QPointF(target), Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, QMimeData(),
+                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        window.table._drag_row = 0
+        with patch.object(QDropEvent, "source", return_value=window.table):
+            window.table.dropEvent(event)
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(event.dropAction(), Qt.DropAction.CopyAction)
+        self.app.processEvents()
+        self.assertEqual(window.table.rowCount(), 3)
+        self.assertEqual([item.name for item in window.commands()], ["第二条", "第一条", "第三条"])
+        moved = window.command(1)
+        self.assertEqual((moved.can_id, moved.data, moved.note, moved.extended, moved.enabled, moved.period_ms),
+                         ("101", "01", "甲", True, False, "20"))
+        self.assertTrue(window.save_timer.isActive())
+        window.save()
+        saved, _ = read_document(Path(self.directory.name) / "commands.json")
+        self.assertEqual([item.name for item in saved], ["第二条", "第一条", "第三条"])
+
+    def test_drag_up_to_first_row_does_not_lose_a_command(self):
+        window = self.window
+        window.populate([Command(name=f"第{row}条") for row in range(5)])
+        target = window.table.visualRect(window.table.model().index(0, 1)).center()
+        event = QDropEvent(QPointF(target), Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, QMimeData(),
+                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        window.table._drag_row = 4
+        with patch.object(QDropEvent, "source", return_value=window.table):
+            window.table.dropEvent(event)
+        self.app.processEvents()
+        self.assertEqual(window.table.rowCount(), 5)
+        self.assertEqual([item.name for item in window.commands()],
+                         ["第4条", "第0条", "第1条", "第2条", "第3条"])
 
     def test_batch_prevalidation_and_periodic_stops_on_edit_and_disconnect(self):
         window = self.window

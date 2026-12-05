@@ -17,6 +17,43 @@ from .storage import read_document, write_document
 from .worker import CANWorker
 
 
+class CommandTable(QTableWidget):
+    rows_moved = Signal(int, int)
+
+    def __init__(self):
+        super().__init__(0, 8)
+        self._drag_row = -1
+
+    def mousePressEvent(self, event):
+        self._drag_row = self.indexAt(event.position().toPoint()).row()
+        super().mousePressEvent(event)
+
+    def dropEvent(self, event):
+        source = self._drag_row
+        if event.source() is not self or source < 0:
+            event.ignore()
+            return
+        row = self.indexAt(event.position().toPoint()).row()
+        position = self.dropIndicatorPosition()
+        if position == QAbstractItemView.DropIndicatorPosition.OnViewport:
+            destination = self.rowCount()
+        elif row < 0:
+            event.ignore()
+            return
+        else:
+            destination = row + int(position == QAbstractItemView.DropIndicatorPosition.BelowItem)
+        if source < destination:
+            destination -= 1
+        if destination == source:
+            event.ignore()
+            return
+        # We reorder the commands ourselves. Do not let Qt delete the source row
+        # after the drop, and rebuild only after its drag handling has finished.
+        event.accept()
+        event.setDropAction(Qt.DropAction.CopyAction)
+        QTimer.singleShot(0, lambda: self.rows_moved.emit(source, destination))
+
+
 class MainWindow(QMainWindow):
     request_connect = Signal(dict)
     request_disconnect = Signal()
@@ -158,10 +195,16 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self.filter_rows)
         toolbar.addWidget(self.search)
         command_layout.addLayout(toolbar)
-        self.table = QTableWidget(0, 8)
+        self.table = CommandTable()
         self.table.setHorizontalHeaderLabels(["勾选", "指令名称", "CAN ID · HEX", "帧格式", "数据 · HEX", "备注", "周期 · ms", "操作"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setDragEnabled(True)
+        self.table.setAcceptDrops(True)
+        self.table.setDropIndicatorShown(True)
+        self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.table.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.table.setDragDropOverwriteMode(False)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setDefaultSectionSize(42)
@@ -171,13 +214,14 @@ class MainWindow(QMainWindow):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self.changed)
+        self.table.rows_moved.connect(self.move_command)
         command_layout.addWidget(self.table)
         sending = QHBoxLayout()
         sending.setSpacing(8)
         self.batch_button = self.button("发送勾选指令", self.send_checked, sending, "primary")
         self.periodic_button = self.button("开始周期发送", self.toggle_periodic, sending)
         sending.addStretch()
-        hint = QLabel("双击单元格编辑 · ID 和数据均为十六进制 · 数据长度自动计算")
+        hint = QLabel("拖动整行调整顺序 · 双击单元格编辑 · ID 和数据均为十六进制")
         hint.setObjectName("hint")
         sending.addWidget(hint)
         command_layout.addLayout(sending)
@@ -417,6 +461,17 @@ class MainWindow(QMainWindow):
         row = self.table.rowCount() - 1
         self.table.selectRow(row)
         self.table.scrollToItem(self.table.item(row, 1))
+
+    def move_command(self, source, destination):
+        if source == destination:
+            return
+        commands = self.commands()
+        command = commands.pop(source)
+        commands.insert(destination, command)
+        self.populate(commands)
+        self.table.selectRow(destination)
+        self.table.scrollToItem(self.table.item(destination, 1))
+        self.changed()
 
     def copy_command(self):
         row = self.table.currentRow()
