@@ -143,3 +143,7 @@ sdk/                    放置厂家 DLL（不提交）
 ## 致谢
 
 ControlCAN SDK、CANalyst-II 及 `ControlCAN.dll` 的版权归创芯科技所有。本仓库不包含厂家二进制文件，使用前请自行获取并遵守其许可。本项目与设备厂商无隶属关系。
+
+## 许可
+
+[MIT](LICENSE)
