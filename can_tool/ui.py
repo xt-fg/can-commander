@@ -6,7 +6,7 @@ import time
 from PySide6.QtCore import QMetaObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QHBoxLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -79,8 +79,11 @@ class MainWindow(QMainWindow):
             self.save_timer.start()
 
     @staticmethod
-    def button(text, callback, layout=None):
+    def button(text, callback, layout=None, role=None):
         button = QPushButton(text)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        if role:
+            button.setProperty("role", role)
         button.clicked.connect(callback)
         if layout is not None:
             layout.addWidget(button)
@@ -88,13 +91,18 @@ class MainWindow(QMainWindow):
 
     def build_ui(self):
         central = QWidget()
+        central.setObjectName("workspace")
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(18, 16, 18, 12)
-        layout.setSpacing(12)
-        title = QLabel("CAN 指令工作台")
-        title.setStyleSheet("font-size: 23px; font-weight: 600;")
-        layout.addWidget(title)
+        layout.setContentsMargins(16, 14, 16, 10)
+        layout.setSpacing(10)
+
+        connection_card = QFrame()
+        connection_card.setObjectName("card")
+        connection_card_layout = QVBoxLayout(connection_card)
+        connection_card_layout.setContentsMargins(14, 12, 14, 12)
+        connection_card_layout.setSpacing(10)
         connection = QHBoxLayout()
+        connection.setSpacing(8)
         self.backend = QComboBox()
         self.backend.addItem("模拟设备", "simulation")
         self.backend.addItem("CANalyst-II", "controlcan")
@@ -116,22 +124,29 @@ class MainWindow(QMainWindow):
         connection.addWidget(self.baudrate)
         connection.addStretch()
         self.connection_status = QLabel("未连接")
+        self.connection_status.setObjectName("connectionStatus")
         connection.addWidget(self.connection_status)
-        self.connect_button = self.button("连接", self.toggle_connection, connection)
-        layout.addLayout(connection)
+        self.connect_button = self.button("连接", self.toggle_connection, connection, "primary")
+        self.connect_button.setMinimumWidth(82)
+        connection_card_layout.addLayout(connection)
         sdk = QHBoxLayout()
+        sdk.setSpacing(8)
         sdk.addWidget(QLabel("厂家 SDK"))
         self.dll_path = QLineEdit(default_dll_path())
         self.dll_path.setPlaceholderText("选择厂家 ControlCAN.dll（自动适配 32 / 64 位）")
         sdk.addWidget(self.dll_path)
         self.browse_button = self.button("选择 DLL", self.browse_dll, sdk)
-        layout.addLayout(sdk)
+        connection_card_layout.addLayout(sdk)
+        layout.addWidget(connection_card)
 
-        commands_panel = QWidget()
+        commands_panel = QFrame()
+        commands_panel.setObjectName("card")
         command_layout = QVBoxLayout(commands_panel)
-        command_layout.setContentsMargins(0, 0, 0, 0)
+        command_layout.setContentsMargins(12, 10, 12, 12)
+        command_layout.setSpacing(10)
         toolbar = QHBoxLayout()
-        self.button("＋ 新增", self.add_command, toolbar)
+        toolbar.setSpacing(6)
+        self.button("＋ 新增", self.add_command, toolbar, "primary")
         self.button("复制", self.copy_command, toolbar)
         self.button("删除", self.delete_commands, toolbar)
         self.import_button = self.button("导入", self.import_commands, toolbar)
@@ -148,7 +163,9 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(42)
+        self.table.horizontalHeader().setHighlightSections(False)
         widths = [52, 180, 110, 90, 190, 260, 95, 80]
         for column, width in enumerate(widths):
             self.table.setColumnWidth(column, width)
@@ -156,17 +173,28 @@ class MainWindow(QMainWindow):
         self.table.itemChanged.connect(self.changed)
         command_layout.addWidget(self.table)
         sending = QHBoxLayout()
-        self.batch_button = self.button("发送勾选指令", self.send_checked, sending)
+        sending.setSpacing(8)
+        self.batch_button = self.button("发送勾选指令", self.send_checked, sending, "primary")
         self.periodic_button = self.button("开始周期发送", self.toggle_periodic, sending)
-        sending.addWidget(QLabel("双击单元格编辑；ID 和数据均为十六进制；数据长度自动计算"))
         sending.addStretch()
+        hint = QLabel("双击单元格编辑 · ID 和数据均为十六进制 · 数据长度自动计算")
+        hint.setObjectName("hint")
+        sending.addWidget(hint)
         command_layout.addLayout(sending)
 
-        logs_panel = QWidget()
+        logs_panel = QFrame()
+        logs_panel.setObjectName("card")
         logs_layout = QVBoxLayout(logs_panel)
-        logs_layout.setContentsMargins(0, 0, 0, 0)
+        logs_layout.setContentsMargins(12, 10, 12, 12)
+        logs_layout.setSpacing(8)
         logs_toolbar = QHBoxLayout()
-        self.counters = QLabel("收发日志   TX 0 / RX 0")
+        logs_toolbar.setSpacing(8)
+        logs_title = QLabel("收发日志")
+        logs_title.setObjectName("sectionTitle")
+        logs_toolbar.addWidget(logs_title)
+        self.counters = QLabel()
+        self.counters.setTextFormat(Qt.TextFormat.RichText)
+        self.update_counters()
         logs_toolbar.addWidget(self.counters)
         logs_toolbar.addStretch()
         self.autoscroll = QCheckBox("自动滚动")
@@ -179,9 +207,12 @@ class MainWindow(QMainWindow):
         self.logs.setHorizontalHeaderLabels(["时间", "方向", "CAN ID", "帧格式", "字节数", "数据 · HEX", "说明"])
         self.logs.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.logs.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.logs.setAlternatingRowColors(True)
+        self.logs.setAlternatingRowColors(False)
+        self.logs.setShowGrid(False)
         self.logs.verticalHeader().hide()
-        for column, width in enumerate([125, 60, 105, 85, 65, 215, 300]):
+        self.logs.verticalHeader().setDefaultSectionSize(32)
+        self.logs.horizontalHeader().setHighlightSections(False)
+        for column, width in enumerate([125, 70, 105, 85, 65, 215, 300]):
             self.logs.setColumnWidth(column, width)
         self.logs.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         logs_layout.addWidget(self.logs)
@@ -192,11 +223,101 @@ class MainWindow(QMainWindow):
         layout.addWidget(splitter)
         self.setCentralWidget(central)
         self.setStyleSheet("""
-            QMainWindow { background: #f5f7fa; }
-            QPushButton { padding: 7px 12px; }
-            QLineEdit, QComboBox, QSpinBox { padding: 5px; }
-            QTableWidget { background: white; gridline-color: #e5e9ef; }
-            QHeaderView::section { padding: 7px; border: 0; background: #e9edf4; }
+            QMainWindow, QWidget#workspace { background: #f3f6fb; }
+            QFrame#card {
+                background: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 10px;
+            }
+            QLabel { color: #344054; background: transparent; }
+            QLabel#sectionTitle { color: #101828; font-size: 14px; font-weight: 600; }
+            QLabel#hint { color: #98a2b3; font-size: 12px; }
+            QLabel#connectionStatus { font-weight: 600; padding-right: 4px; }
+            QPushButton {
+                background: #ffffff;
+                color: #344054;
+                border: 1px solid #d0d5dd;
+                border-radius: 6px;
+                padding: 7px 13px;
+                min-height: 18px;
+            }
+            QPushButton:hover { background: #f8fafc; border-color: #98a2b3; }
+            QPushButton:pressed { background: #eef2f6; }
+            QPushButton:disabled {
+                color: #b0b7c3;
+                background: #f5f6f8;
+                border-color: #e4e7ec;
+            }
+            QPushButton[role="primary"] {
+                color: #ffffff;
+                background: #246bfd;
+                border-color: #246bfd;
+                font-weight: 600;
+            }
+            QPushButton[role="primary"]:hover { background: #175cd3; border-color: #175cd3; }
+            QPushButton[role="primary"]:pressed { background: #1849a9; border-color: #1849a9; }
+            QPushButton[role="primary"]:disabled {
+                color: #e4e7ec;
+                background: #b2ccff;
+                border-color: #b2ccff;
+            }
+            QPushButton[role="tableAction"] {
+                color: #175cd3;
+                background: #eff4ff;
+                border-color: #d1e0ff;
+                padding: 5px 10px;
+            }
+            QPushButton[role="tableAction"]:hover { background: #e0eaff; border-color: #b2ccff; }
+            QLineEdit, QComboBox, QSpinBox {
+                color: #1d2939;
+                background: #ffffff;
+                border: 1px solid #d9e0ea;
+                border-radius: 6px;
+                padding: 6px 8px;
+                min-height: 18px;
+                selection-background-color: #175cd3;
+                selection-color: #ffffff;
+            }
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #246bfd; }
+            QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+                color: #98a2b3;
+                background: #f5f6f8;
+                border-color: #e4e7ec;
+            }
+            QTableWidget {
+                color: #344054;
+                background: #ffffff;
+                alternate-background-color: #f8fafc;
+                border: 0;
+                outline: 0;
+                selection-background-color: #c7dcff;
+                selection-color: #101828;
+            }
+            QTableWidget::item { padding: 6px; border: 0; }
+            QHeaderView::section {
+                color: #475467;
+                background: #f8fafc;
+                font-weight: 600;
+                padding: 8px;
+                border: 0;
+                border-bottom: 1px solid #e4e7ec;
+            }
+            QTableWidget QComboBox {
+                background: transparent;
+                border-color: transparent;
+                padding: 4px 6px;
+            }
+            QTableWidget QComboBox:hover { background: #ffffff; border-color: #d0d5dd; }
+            QCheckBox { color: #475467; background: transparent; spacing: 6px; }
+            QStatusBar { color: #667085; background: #f3f6fb; }
+            QSplitter::handle { background: transparent; height: 8px; }
+            QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+            QScrollBar::handle:vertical { background: #d0d5dd; border-radius: 4px; min-height: 28px; }
+            QScrollBar::handle:vertical:hover { background: #98a2b3; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+            QScrollBar::handle:horizontal { background: #d0d5dd; border-radius: 4px; min-width: 28px; }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
         """)
         self.backend.currentIndexChanged.connect(self.settings_changed)
         self.device_index.valueChanged.connect(self.changed)
@@ -244,6 +365,8 @@ class MainWindow(QMainWindow):
             frame_type.currentIndexChanged.connect(self.changed)
             self.table.setCellWidget(row, 3, frame_type)
             send = QPushButton("发送")
+            send.setCursor(Qt.CursorShape.PointingHandCursor)
+            send.setProperty("role", "tableAction")
             send.clicked.connect(lambda _checked=False, button=send: self.send_row(self.table.indexAt(button.pos()).row()))
             send.setEnabled(self._connected)
             self.table.setCellWidget(row, 7, send)
@@ -452,17 +575,40 @@ class MainWindow(QMainWindow):
                              "扩展帧" if frame.extended else "标准帧", str(len(frame.data)),
                              "" if remote else frame.data.hex(" ").upper(),
                              "远程帧" if remote else (f"{name} · 已提交适配器" if direction == "TX" else "")])
-        self.counters.setText(f"收发日志   TX {self.tx_count} / RX {self.rx_count}")
+        self.update_counters()
+
+    def update_counters(self):
+        self.counters.setText(
+            f'<span style="color:#175cd3">● TX 发送 {self.tx_count}</span>'
+            '<span style="color:#c0c7d1">　/　</span>'
+            f'<span style="color:#067647">● RX 接收 {self.rx_count}</span>'
+        )
 
     def append_log(self, values):
         if self.logs.rowCount() >= 1500:
             self.logs.removeRow(0)
         row = self.logs.rowCount()
         self.logs.insertRow(row)
+        direction = values[1]
+        row_colors = {
+            "TX": ("#edf4ff", "#175cd3"),
+            "RX": ("#ecf9f2", "#067647"),
+            "错误": ("#fff1f0", "#b42318"),
+            "系统": ("#f8fafc", "#667085"),
+        }
+        background, accent = row_colors.get(direction, ("#ffffff", "#344054"))
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
-            if values[1] == "错误":
-                item.setForeground(QColor("#b42318"))
+            item.setBackground(QColor(background))
+            if column == 1 or direction == "错误":
+                item.setForeground(QColor(accent))
+            if column == 1:
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if column in (2, 5):
+                item.setFont(QFont("Consolas", 9))
             self.logs.setItem(row, column, item)
         if self.autoscroll.isChecked():
             self.logs.scrollToBottom()
@@ -470,7 +616,7 @@ class MainWindow(QMainWindow):
     def clear_logs(self):
         self.logs.setRowCount(0)
         self.tx_count = self.rx_count = 0
-        self.counters.setText("收发日志   TX 0 / RX 0")
+        self.update_counters()
 
     def import_commands(self):
         path, _ = QFileDialog.getOpenFileName(self, "导入指令集（替换当前指令表）", "", "JSON (*.json)")
