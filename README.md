@@ -24,8 +24,8 @@
 ## 安装与运行
 
 ```powershell
-git clone <repo-url> CAN
-cd CAN
+git clone https://github.com/xt-fg/can-commander.git
+cd can-commander
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe main.py
