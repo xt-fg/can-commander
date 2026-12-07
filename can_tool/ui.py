@@ -7,11 +7,12 @@ from PySide6.QtCore import QMetaObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QPushButton, QSpinBox, QSplitter, QTabBar, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
-from .models import Command
+from .models import Command, normalize_group_name
 from .sdk_paths import default_dll_path, resolve_saved_dll_path
 from .storage import read_document, write_document
 from .worker import CANWorker
@@ -35,15 +36,20 @@ class CommandTable(QTableWidget):
             return
         row = self.indexAt(event.position().toPoint()).row()
         position = self.dropIndicatorPosition()
+        visible = [index for index in range(self.rowCount()) if not self.isRowHidden(index)]
+        if source not in visible:
+            event.ignore()
+            return
         if position == QAbstractItemView.DropIndicatorPosition.OnViewport:
-            destination = self.rowCount()
-        elif row < 0:
+            destination = len(visible)
+        elif row not in visible:
             event.ignore()
             return
         else:
-            destination = row + int(position == QAbstractItemView.DropIndicatorPosition.BelowItem)
-        if source < destination:
+            destination = visible.index(row) + int(position == QAbstractItemView.DropIndicatorPosition.BelowItem)
+        if visible.index(source) < destination:
             destination -= 1
+        destination = visible[destination]
         if destination == source:
             event.ignore()
             return
@@ -71,6 +77,9 @@ class MainWindow(QMainWindow):
         self._send_pending = False
         self._save_blocked = False
         self._jobs = []
+        self.groups = ["接口板", "存储", "GPU"]
+        self._active_group = None
+        self._periodic_scope = ""
         self.tx_count = self.rx_count = 0
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
@@ -104,6 +113,7 @@ class MainWindow(QMainWindow):
                 self._save_blocked = True
                 load_error = str(exc)
         self.apply_settings(settings)
+        self.apply_groups(settings, commands)
         self.populate(commands)
         self._loading = False
         self.update_connection_controls()
@@ -181,13 +191,39 @@ class MainWindow(QMainWindow):
         command_layout = QVBoxLayout(commands_panel)
         command_layout.setContentsMargins(12, 10, 12, 12)
         command_layout.setSpacing(10)
+        group_bar = QHBoxLayout()
+        group_bar.setSpacing(6)
+        self.group_tabs = QTabBar()
+        self.group_tabs.setObjectName("groupTabs")
+        self.group_tabs.setExpanding(False)
+        self.group_tabs.setDrawBase(False)
+        self.group_tabs.setMovable(True)
+        self.group_tabs.setUsesScrollButtons(True)
+        self.group_tabs.currentChanged.connect(self.group_changed)
+        self.group_tabs.tabMoved.connect(self.group_tab_moved)
+        self.group_tabs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.group_tabs.customContextMenuRequested.connect(self.group_context_menu)
+        group_bar.addWidget(self.group_tabs, 1)
+        self.button("＋ 分组", self.add_group, group_bar)
+        self.manage_group_button = self.button("管理分组", lambda: None, group_bar)
+        group_menu = QMenu(self.manage_group_button)
+        self.rename_group_action = group_menu.addAction("重命名当前分组", self.rename_group)
+        self.delete_group_action = group_menu.addAction("删除当前分组（指令移至未分类）", self.delete_group)
+        self.manage_group_button.setMenu(group_menu)
+        command_layout.addLayout(group_bar)
         toolbar = QHBoxLayout()
         toolbar.setSpacing(6)
         self.button("＋ 新增", self.add_command, toolbar, "primary")
         self.button("复制", self.copy_command, toolbar)
         self.button("删除", self.delete_commands, toolbar)
+        self.move_group_button = self.button("移动到分组", self.move_selected_commands, toolbar)
+        self.move_group_button.setToolTip("选中表格行后移动；Ctrl / Shift 可多选，勾选框用于发送")
         self.import_button = self.button("导入", self.import_commands, toolbar)
-        self.button("导出", self.export_commands, toolbar)
+        self.export_button = self.button("导出", lambda: None, toolbar)
+        export_menu = QMenu(self.export_button)
+        export_menu.addAction("导出当前分组", lambda: self.export_commands())
+        export_menu.addAction("导出全部分组", lambda: self.export_commands(all_groups=True))
+        self.export_button.setMenu(export_menu)
         toolbar.addStretch()
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索名称、ID 或备注")
@@ -214,17 +250,24 @@ class MainWindow(QMainWindow):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self.changed)
+        self.table.itemSelectionChanged.connect(self.update_move_button)
         self.table.rows_moved.connect(self.move_command)
         command_layout.addWidget(self.table)
         sending = QHBoxLayout()
         sending.setSpacing(8)
         self.batch_button = self.button("发送勾选指令", self.send_checked, sending, "primary")
         self.periodic_button = self.button("开始周期发送", self.toggle_periodic, sending)
+        self.scope_label = QLabel()
+        self.scope_label.setObjectName("hint")
+        sending.addWidget(self.scope_label)
         sending.addStretch()
+        self.periodic_status = QLabel("周期发送未启动")
+        self.periodic_status.setObjectName("periodicStatus")
+        sending.addWidget(self.periodic_status)
+        command_layout.addLayout(sending)
         hint = QLabel("拖动整行调整顺序 · 双击单元格编辑 · ID 和数据均为十六进制")
         hint.setObjectName("hint")
-        sending.addWidget(hint)
-        command_layout.addLayout(sending)
+        command_layout.addWidget(hint)
 
         logs_panel = QFrame()
         logs_panel.setObjectName("card")
@@ -263,7 +306,7 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(commands_panel)
         splitter.addWidget(logs_panel)
-        splitter.setSizes([400, 240])
+        splitter.setSizes([450, 240])
         layout.addWidget(splitter)
         self.setCentralWidget(central)
         self.setStyleSheet("""
@@ -276,6 +319,22 @@ class MainWindow(QMainWindow):
             QLabel { color: #344054; background: transparent; }
             QLabel#sectionTitle { color: #101828; font-size: 14px; font-weight: 600; }
             QLabel#hint { color: #98a2b3; font-size: 12px; }
+            QLabel#periodicStatus { color: #98a2b3; font-size: 12px; }
+            QTabBar#groupTabs::tab {
+                color: #667085;
+                background: #f8fafc;
+                border: 1px solid #e4e7ec;
+                border-radius: 6px;
+                padding: 8px 14px;
+                margin-right: 6px;
+            }
+            QTabBar#groupTabs::tab:selected {
+                color: #175cd3;
+                background: #eff4ff;
+                border-color: #b2ccff;
+                font-weight: 600;
+            }
+            QTabBar#groupTabs::tab:hover { background: #eef4ff; }
             QLabel#connectionStatus { font-weight: 600; padding-right: 4px; }
             QPushButton {
                 background: #ffffff;
@@ -372,7 +431,8 @@ class MainWindow(QMainWindow):
     def settings(self):
         return {"backend": self.backend.currentData(), "device_index": self.device_index.value(),
                 "channel": self.channel.currentIndex(), "baudrate": self.baudrate.currentData(),
-                "dll_path": self.dll_path.text().strip()}
+                "dll_path": self.dll_path.text().strip(), "groups": list(self.groups),
+                "active_group": self._active_group}
 
     def apply_settings(self, settings):
         if settings.get("backend") == "controlcan":
@@ -387,11 +447,167 @@ class MainWindow(QMainWindow):
         if isinstance(settings.get("dll_path"), str):
             self.dll_path.setText(resolve_saved_dll_path(settings["dll_path"]))
 
+    def apply_groups(self, settings, commands):
+        self.groups = list(settings.get("groups", ["接口板", "存储", "GPU"]))
+        names = {name.casefold(): name for name in self.groups}
+        for command in commands:
+            if command.group:
+                key = command.group.casefold()
+                if key not in names:
+                    self.groups.append(command.group)
+                    names[key] = command.group
+                command.group = names[key]
+        active = settings.get("active_group")
+        self._active_group = active if active == "" or active in self.groups else None
+
+    def scope_name(self):
+        return "全部" if self._active_group is None else (self._active_group or "未分类")
+
+    def in_current_group(self, row):
+        return self._active_group is None or self.table.item(row, 1).data(Qt.ItemDataRole.UserRole) == self._active_group
+
+    def refresh_group_tabs(self):
+        counts = {name: 0 for name in ["", *self.groups]}
+        for row in range(self.table.rowCount()):
+            name = self.table.item(row, 1).data(Qt.ItemDataRole.UserRole) or ""
+            counts[name] = counts.get(name, 0) + 1
+        self.group_tabs.blockSignals(True)
+        while self.group_tabs.count():
+            self.group_tabs.removeTab(0)
+        for name in [None, *self.groups, ""]:
+            label = "全部" if name is None else (name or "未分类")
+            count = self.table.rowCount() if name is None else counts[name]
+            index = self.group_tabs.addTab(f"{label} ({count})")
+            self.group_tabs.setTabData(index, name)
+            self.group_tabs.setTabToolTip(index, f"{label} · {count} 条指令；拖动分组可调整顺序")
+            if name == self._active_group:
+                self.group_tabs.setCurrentIndex(index)
+        self.group_tabs.blockSignals(False)
+        self.update_group_controls()
+
+    def update_group_controls(self):
+        editable = bool(self._active_group)
+        self.rename_group_action.setEnabled(editable)
+        self.delete_group_action.setEnabled(editable)
+        self.manage_group_button.setEnabled(editable)
+        self.search.setPlaceholderText(f"搜索{self.scope_name()}的名称、ID 或备注")
+
+    def group_changed(self, index):
+        if index < 0 or self._loading:
+            return
+        self._active_group = self.group_tabs.tabData(index)
+        self.table.clearSelection()
+        self.table.setCurrentItem(None)
+        self.update_group_controls()
+        self.filter_rows()
+        self.save_timer.start()
+
+    def group_tab_moved(self, _source, _destination):
+        self.groups = [self.group_tabs.tabData(index) for index in range(self.group_tabs.count())
+                       if self.group_tabs.tabData(index)]
+        # Keep the two built-in views pinned, even if they were dragged.
+        self.refresh_group_tabs()
+        self.save_timer.start()
+
+    def group_context_menu(self, position):
+        index = self.group_tabs.tabAt(position)
+        if index < 0 or not self.group_tabs.tabData(index):
+            return
+        self.group_tabs.setCurrentIndex(index)
+        self.manage_group_button.menu().exec(self.group_tabs.mapToGlobal(position))
+
+    def prompt_group_name(self, title, current=""):
+        name, accepted = QInputDialog.getText(self, title, "分组名称：", text=current)
+        if not accepted:
+            return None
+        try:
+            name = normalize_group_name(name)
+            if any(group.casefold() == name.casefold() for group in self.groups if group != current):
+                raise ValueError("已有同名分组，请使用其他名称")
+        except ValueError as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return None
+        return name
+
+    def add_group(self):
+        name = self.prompt_group_name("新增分组")
+        if name is None:
+            return
+        self.groups.append(name)
+        self._active_group = name
+        self.table.clearSelection()
+        self.table.setCurrentItem(None)
+        self.refresh_group_tabs()
+        self.filter_rows()
+        self.save_timer.start()
+
+    def rename_group(self):
+        old = self._active_group
+        if not old:
+            return
+        name = self.prompt_group_name("重命名分组", old)
+        if name is None or name == old:
+            return
+        commands = self.commands()
+        for command in commands:
+            if command.group == old:
+                command.group = name
+        self.groups[self.groups.index(old)] = name
+        self._active_group = name
+        self.populate(commands)
+        self.changed()
+
+    def delete_group(self):
+        name = self._active_group
+        if not name:
+            return
+        commands = self.commands()
+        count = sum(command.group == name for command in commands)
+        result = QMessageBox.question(self, "删除分组",
+                                      f"删除“{name}”？其中 {count} 条指令会移至“未分类”，指令内容会保留。",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if result != QMessageBox.StandardButton.Yes:
+            return
+        for command in commands:
+            if command.group == name:
+                command.group = ""
+        self.groups.remove(name)
+        self._active_group = ""
+        self.populate(commands)
+        self.changed()
+
+    def selected_command_rows(self):
+        return [index.row() for index in self.table.selectionModel().selectedRows()
+                if not self.table.isRowHidden(index.row())]
+
+    def update_move_button(self):
+        self.move_group_button.setEnabled(bool(self.selected_command_rows()))
+
+    def move_selected_commands(self):
+        rows = self.selected_command_rows()
+        if not rows:
+            return
+        choices = ["未分类", *self.groups]
+        target, accepted = QInputDialog.getItem(self, "移动指令", f"将选中的 {len(rows)} 条指令移动到：",
+                                               choices, editable=False)
+        if not accepted:
+            return
+        target = "" if target == "未分类" else target
+        commands = self.commands()
+        for row in rows:
+            commands[row].group = target
+        self.populate(commands)
+        self.changed()
+        self.statusBar().showMessage(f"已将 {len(rows)} 条指令移至“{target or '未分类'}”")
+
     def populate(self, commands):
         previous = self._loading
         self._loading = True
         self.table.setRowCount(0)
         for command in commands:
+            if command.group and command.group not in self.groups:
+                self.groups.append(command.group)
             row = self.table.rowCount()
             self.table.insertRow(row)
             enabled = QTableWidgetItem()
@@ -400,6 +616,8 @@ class MainWindow(QMainWindow):
             self.table.setItem(row, 0, enabled)
             for column, value in ((1, command.name), (2, command.can_id), (4, command.data), (5, command.note), (6, command.period_ms)):
                 self.table.setItem(row, column, QTableWidgetItem(value))
+            self.table.item(row, 1).setData(Qt.ItemDataRole.UserRole, command.group)
+            self.table.item(row, 1).setToolTip(f"分组：{command.group or '未分类'}")
             frame_type = QComboBox()
             frame_type.addItems(["标准帧", "扩展帧"])
             frame_type.setCurrentIndex(int(command.extended))
@@ -412,6 +630,7 @@ class MainWindow(QMainWindow):
             send.setEnabled(self._connected)
             self.table.setCellWidget(row, 7, send)
         self._loading = previous
+        self.refresh_group_tabs()
         self.filter_rows()
 
     def command(self, row):
@@ -419,7 +638,8 @@ class MainWindow(QMainWindow):
                        data=self.table.item(row, 4).text(), note=self.table.item(row, 5).text(),
                        extended=bool(self.table.cellWidget(row, 3).currentIndex()),
                        enabled=self.table.item(row, 0).checkState() == Qt.CheckState.Checked,
-                       period_ms=self.table.item(row, 6).text())
+                       period_ms=self.table.item(row, 6).text(),
+                       group=self.table.item(row, 1).data(Qt.ItemDataRole.UserRole) or "")
 
     def commands(self):
         return [self.command(row) for row in range(self.table.rowCount())]
@@ -450,21 +670,35 @@ class MainWindow(QMainWindow):
         text = self.search.text().strip().casefold()
         for row in range(self.table.rowCount()):
             fields = [self.table.item(row, column) for column in (1, 2, 5)]
-            self.table.setRowHidden(row, bool(text) and not any(text in item.text().casefold() for item in fields if item))
+            matches = not text or any(text in item.text().casefold() for item in fields if item)
+            self.table.setRowHidden(row, not self.in_current_group(row) or not matches)
+        self.scope_label.setText(f"{self.scope_name()} · 已勾选 {len(self.checked_rows())} 条")
+        self.scope_label.setToolTip("批量和周期发送作用于当前分组的勾选指令；搜索仅过滤显示，不改变发送范围")
+        self.update_move_button()
 
     def add_command(self):
-        self.populate(self.commands() + [Command()])
+        self.search.clear()
+        self.populate(self.commands() + [Command(group=self._active_group or "")])
         self.changed()
         row = self.table.rowCount() - 1
         self.table.selectRow(row)
         self.table.scrollToItem(self.table.item(row, 1))
 
     def move_command(self, source, destination):
-        if source == destination:
+        if source == destination or not (0 <= source < self.table.rowCount() and 0 <= destination < self.table.rowCount()):
             return
         commands = self.commands()
-        command = commands.pop(source)
-        commands.insert(destination, command)
+        # Reorder only visible slots, preserving the order of every other group.
+        visible = [row for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)]
+        if source not in visible or destination not in visible:
+            return
+        target = visible.index(destination)
+        reordered = [commands[row] for row in visible]
+        command = reordered.pop(visible.index(source))
+        reordered.insert(target, command)
+        for row, item in zip(visible, reordered):
+            commands[row] = item
+        destination = visible[target]
         self.populate(commands)
         self.table.selectRow(destination)
         self.table.scrollToItem(self.table.item(destination, 1))
@@ -472,7 +706,7 @@ class MainWindow(QMainWindow):
 
     def copy_command(self):
         row = self.table.currentRow()
-        if row < 0:
+        if row < 0 or self.table.isRowHidden(row):
             return
         commands = self.commands()
         copy = self.command(row)
@@ -483,7 +717,7 @@ class MainWindow(QMainWindow):
         self.changed()
 
     def delete_commands(self):
-        rows = {index.row() for index in self.table.selectionModel().selectedRows()}
+        rows = set(self.selected_command_rows())
         if rows:
             self.populate([command for row, command in enumerate(self.commands()) if row not in rows])
             self.changed()
@@ -547,7 +781,7 @@ class MainWindow(QMainWindow):
         return True
 
     def send_row(self, row):
-        if row < 0 or not self._connected:
+        if row < 0 or not self._connected or self.table.isRowHidden(row):
             return
         try:
             if not self.submit(self.validated_items([row])):
@@ -556,7 +790,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "指令格式错误", str(exc))
 
     def checked_rows(self):
-        return [row for row in range(self.table.rowCount()) if self.command(row).enabled]
+        return [row for row in range(self.table.rowCount()) if self.in_current_group(row)
+                and self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
 
     def send_checked(self):
         rows = self.checked_rows()
@@ -587,6 +822,9 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("请先勾选需要周期发送的指令")
                 return
             self._jobs = jobs
+            self._periodic_scope = self.scope_name()
+            self.periodic_status.setText(f"正在发送：{self._periodic_scope} · {len(jobs)} 条")
+            self.periodic_status.setStyleSheet("color: #067647;")
             self.periodic_button.setText("停止周期发送")
             self.periodic_timer.start()
         except ValueError as exc:
@@ -607,7 +845,10 @@ class MainWindow(QMainWindow):
     def stop_periodic(self):
         self.periodic_timer.stop()
         self._jobs = []
+        self._periodic_scope = ""
         self.periodic_button.setText("开始周期发送")
+        self.periodic_status.setText("周期发送未启动")
+        self.periodic_status.setStyleSheet("")
 
     def batch_finished(self):
         self._send_pending = False
@@ -671,28 +912,36 @@ class MainWindow(QMainWindow):
         self.update_counters()
 
     def import_commands(self):
-        path, _ = QFileDialog.getOpenFileName(self, "导入指令集（替换当前指令表）", "", "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "导入指令集（替换全部分组，原数据会备份）", "", "JSON (*.json)")
         if not path:
             return
         try:
-            commands, _settings = read_document(path)
+            commands, imported_settings = read_document(path)
             # Keep an export of the current document before replacing its commands.
             if not self._save_blocked:
                 write_document(self.data_path.with_name("commands.before-import.json"), self.commands(), self.settings())
             elif self.data_path.exists():
                 shutil.copy2(self.data_path, self.data_path.with_name("commands.before-import.json"))
             self.stop_periodic()
+            self.apply_groups(imported_settings, commands)
+            self.search.clear()
             self.populate(commands)
             self._save_blocked = False
             self.changed()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "导入失败", str(exc))
 
-    def export_commands(self):
-        path, _ = QFileDialog.getSaveFileName(self, "导出指令集", "CAN指令.json", "JSON (*.json)")
+    def export_commands(self, all_groups=False):
+        scope = "全部" if all_groups else self.scope_name()
+        path, _ = QFileDialog.getSaveFileName(self, f"导出{scope}指令集", "CAN指令.json", "JSON (*.json)")
         if path:
             try:
-                write_document(path, self.commands(), self.settings())
+                commands = self.commands()
+                settings = self.settings()
+                if not all_groups and self._active_group is not None:
+                    commands = [command for command in commands if command.group == self._active_group]
+                    settings["groups"] = [self._active_group] if self._active_group else []
+                write_document(path, commands, settings)
                 self.statusBar().showMessage(f"已导出 · {path}")
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "导出失败", str(exc))

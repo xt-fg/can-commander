@@ -13,6 +13,8 @@ from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
 
 from can_tool.ui import MainWindow
+from can_tool.models import Command
+from can_tool.storage import write_document
 
 
 app = QApplication([])
@@ -21,6 +23,21 @@ font_path = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc"
 if font_path.exists():
     QFontDatabase.addApplicationFont(str(font_path))
 with tempfile.TemporaryDirectory() as directory:
+    commands = [
+        Command(name="接口板上电", can_id="1841B840", data="01 08 01 01 AA AA AA AA",
+                note="接口板供电控制", extended=True, group="接口板"),
+        Command(name="接口板下电", can_id="1841B840", data="01 08 02 01 AA AA AA AA",
+                extended=True, enabled=False, group="接口板"),
+        Command(name="存储上电", can_id="1841B840", data="01 03 01 01 AA AA AA AA",
+                note="存储模块供电控制", extended=True, group="存储"),
+        Command(name="存储下电", can_id="1841B840", data="01 03 02 01 AA AA AA AA",
+                extended=True, enabled=False, group="存储"),
+        Command(name="GPU1上电", can_id="1841B840", data="01 01 01 01 AA AA AA AA",
+                note="GPU 模块供电控制", extended=True, group="GPU"),
+        Command(name="GPU1下电", can_id="1841B840", data="01 01 02 01 AA AA AA AA",
+                extended=True, group="GPU"),
+    ]
+    write_document(Path(directory) / "commands.json", commands, {"groups": ["接口板", "存储", "GPU"]})
     window = MainWindow(directory)
     window.show()
     window.connect_button.click()

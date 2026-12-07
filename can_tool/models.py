@@ -2,6 +2,15 @@ from dataclasses import asdict, dataclass
 import re
 
 
+def normalize_group_name(name):
+    if not isinstance(name, str):
+        raise ValueError("分组名称必须是字符串")
+    name = name.strip()
+    if not name or name in ("全部", "未分类"):
+        raise ValueError("请填写分组名称，且不能使用“全部”或“未分类”")
+    return name
+
+
 @dataclass(frozen=True)
 class Frame:
     can_id: int
@@ -18,6 +27,7 @@ class Command:
     extended: bool = False
     enabled: bool = True
     period_ms: str = "1000"
+    group: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -32,6 +42,8 @@ class Command:
             if type(item) is not type(default):
                 raise ValueError(f"指令字段 {key} 的类型不正确")
             defaults[key] = item
+        if defaults["group"]:
+            defaults["group"] = normalize_group_name(defaults["group"])
         return cls(**defaults)
 
     def frame(self):

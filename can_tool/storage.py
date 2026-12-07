@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .models import Command
+from .models import Command, normalize_group_name
 
 
 def read_document(path):
@@ -17,6 +17,13 @@ def read_document(path):
     if not isinstance(settings, dict):
         raise ValueError("settings 必须是 JSON 对象")
     commands = [Command.from_dict(item) for item in value["commands"]]
+    if "groups" in settings:
+        if not isinstance(settings["groups"], list):
+            raise ValueError("groups 必须是分组名称列表")
+        groups = [normalize_group_name(name) for name in settings["groups"]]
+        if len({name.casefold() for name in groups}) != len(groups):
+            raise ValueError("分组名称不能重复")
+        settings["groups"] = groups
     return commands, settings
 
 

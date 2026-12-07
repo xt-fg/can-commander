@@ -51,6 +51,27 @@ class CommandTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_document(path)
 
+    def test_legacy_commands_and_group_metadata_roundtrip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "commands.json"
+            path.write_text('{"version":1,"commands":[{"name":"旧指令"}]}', encoding="utf-8")
+            self.assertEqual(read_document(path)[0][0].group, "")
+            commands = [Command(name="上电", group="接口板", note="保留备注")]
+            settings = {"groups": ["GPU", "接口板", "空分组"], "active_group": "接口板"}
+            write_document(path, commands, settings)
+            self.assertEqual(read_document(path), (commands, settings))
+
+    def test_invalid_group_metadata_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "commands.json"
+            for groups in ('"GPU"', '["GPU", "gpu"]', '["全部"]', '[""]', '[3]'):
+                with self.subTest(groups=groups), self.assertRaises(ValueError):
+                    path.write_text('{"version":1,"commands":[],"settings":{"groups":' + groups + '}}',
+                                    encoding="utf-8")
+                    read_document(path)
+            with self.assertRaises(ValueError):
+                Command.from_dict({"group": 3})
+
 
 class FakeFunction:
     def __init__(self, callback):
