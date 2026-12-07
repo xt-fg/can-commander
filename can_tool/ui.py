@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .models import Command
-from .sdk_paths import default_dll_path
+from .sdk_paths import default_dll_path, resolve_saved_dll_path
 from .storage import read_document, write_document
 from .worker import CANWorker
 
@@ -385,10 +385,7 @@ class MainWindow(QMainWindow):
         if baud_index >= 0:
             self.baudrate.setCurrentIndex(baud_index)
         if isinstance(settings.get("dll_path"), str):
-            saved_path = settings["dll_path"]
-            old_default = Path(__file__).resolve().parent.parent / "sdk" / "ControlCAN.dll"
-            if saved_path and (Path(saved_path).is_file() or Path(saved_path) != old_default):
-                self.dll_path.setText(saved_path)
+            self.dll_path.setText(resolve_saved_dll_path(settings["dll_path"]))
 
     def populate(self, commands):
         previous = self._loading

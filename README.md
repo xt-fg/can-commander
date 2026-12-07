@@ -41,6 +41,23 @@ python -m venv .venv
 
 已安装 uv 时，可用 `uv pip install --python .venv\Scripts\python.exe -r requirements.txt` 安装依赖。
 
+## Windows 便携包
+
+便携版适用于 64 位 Windows 10/11。将压缩包完整解压后双击 `CANCommander.exe`，无需安装 Python。请保留整个目录，指令自动保存到 EXE 旁的 `data/commands.json`，随整个文件夹迁移。连接真实设备仍需要在目标电脑安装厂家 USB 驱动。
+
+打包前，将厂家 32 位 `ControlCAN.dll` 及配套依赖放进 `sdk`，并用 `setup_bridge32.cmd` 准备运行环境。然后运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe tools\build_portable.py --data-file data\commands.json
+```
+
+不指定 `--data-file` 时使用内置示例指令；指定 `--driver-dir 厂家驱动目录` 可附带驱动安装文件。输出为 `dist/CANCommander_Portable/`、同名 ZIP 和 SHA-256 校验文件。已有输出不会被覆盖，可用 `--name` 指定新名称。
+
+打包脚本会将 GUI、图标、SDK、32 位 Python、通信脚本和所选指令表放进包内，清除指令文件中的本机 DLL 路径；随后将整包复制到含中文和空格的路径，以无项目 Python 环境变量、无项目 PATH 且不同工作目录的方式运行 EXE 自检，通过后才生成 ZIP。
+
+便携版可运行 `CANCommander.exe --self-test check-report.json`，检查界面模拟收发、指令保存、32 位进程回显与退出以及厂家 DLL 加载。检查使用临时指令表，不打开真实 CAN 设备，不修改已有指令。实机连接及总线收发需另外验证。
+
 ## 先用模拟模式试一下
 
 首次启动默认选择"模拟设备"。点击"连接"，再点某条指令旁的"发送"，日志会显示 TX 以及模拟 RX 回显。模拟模式不访问真实 CAN 设备，也不会模拟设备协议响应。
