@@ -6,23 +6,87 @@ import time
 from PySide6.QtCore import QMetaObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPushButton, QSpinBox, QSplitter, QTabBar, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-from .models import Command, normalize_group_name
+from .models import Command, SendRequest, normalize_group_name
 from .sdk_paths import default_dll_path, resolve_saved_dll_path
 from .storage import read_document, write_document
 from .worker import CANWorker
+
+
+REPLY_FIELDS = ("reply_enabled", "reply_id", "reply_extended", "reply_data", "reply_timeout_ms", "reply_max_attempts")
+REPLY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+class ReplyDialog(QDialog):
+    def __init__(self, command, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"应答重发设置 · {command.name}")
+        self.setMinimumWidth(490)
+        layout = QVBoxLayout(self)
+        self.enabled = QCheckBox("启用：点击发送后，未收到匹配应答就自动重发")
+        self.enabled.setChecked(command.reply_enabled)
+        layout.addWidget(self.enabled)
+        form = QFormLayout()
+        self.reply_id = QLineEdit(command.reply_id)
+        self.reply_id.setPlaceholderText("如 201；填 * 表示任意 ID / 帧格式")
+        form.addRow("应答 CAN ID · HEX", self.reply_id)
+        self.extended = QComboBox()
+        self.extended.addItems(["标准帧", "扩展帧"])
+        self.extended.setCurrentIndex(int(command.reply_extended))
+        form.addRow("应答帧格式", self.extended)
+        self.data = QLineEdit(command.reply_data)
+        self.data.setPlaceholderText("留空匹配任意数据；如 01 ?? FF")
+        form.addRow("应答数据 · HEX", self.data)
+        self.timeout = QLineEdit(command.reply_timeout_ms)
+        form.addRow("等待 / 重发间隔 · ms", self.timeout)
+        self.maximum = QLineEdit(command.reply_max_attempts)
+        form.addRow("最大发送次数", self.maximum)
+        layout.addLayout(form)
+        hint = QLabel("0 次表示无限重发，次数包含首次发送。\n"
+                      "数据非空时必须长度一致；?? 匹配任意一个字节。远程帧不算应答。\n"
+                      "ID 为 * 且数据留空时，收到任意数据帧即停止。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.enabled.toggled.connect(self.update_fields)
+        self.reply_id.textChanged.connect(self.update_fields)
+        self.update_fields()
+
+    def update_fields(self, *_):
+        enabled = self.enabled.isChecked()
+        for widget in (self.reply_id, self.data, self.timeout, self.maximum):
+            widget.setEnabled(enabled)
+        self.extended.setEnabled(enabled and self.reply_id.text().strip() != "*")
+
+    def values(self):
+        return dict(reply_enabled=self.enabled.isChecked(), reply_id=self.reply_id.text(),
+                    reply_extended=bool(self.extended.currentIndex()), reply_data=self.data.text(),
+                    reply_timeout_ms=self.timeout.text(), reply_max_attempts=self.maximum.text())
+
+    def validate_and_accept(self):
+        try:
+            Command(**self.values()).reply_policy()
+        except ValueError as exc:
+            QMessageBox.warning(self, "应答设置错误", str(exc))
+            return
+        self.accept()
 
 
 class CommandTable(QTableWidget):
     rows_moved = Signal(int, int)
 
     def __init__(self):
-        super().__init__(0, 8)
+        super().__init__(0, 9)
         self._drag_row = -1
 
     def mousePressEvent(self, event):
@@ -64,6 +128,8 @@ class MainWindow(QMainWindow):
     request_connect = Signal(dict)
     request_disconnect = Signal()
     request_send = Signal(list)
+    request_stop_retries = Signal()
+    request_stop_retry = Signal(int)
 
     def __init__(self, data_dir):
         super().__init__()
@@ -77,6 +143,8 @@ class MainWindow(QMainWindow):
         self._send_pending = False
         self._save_blocked = False
         self._jobs = []
+        self._retry_tasks = {}
+        self._retry_token = 0
         self.groups = ["接口板", "存储", "GPU"]
         self._active_group = None
         self._periodic_scope = ""
@@ -96,10 +164,13 @@ class MainWindow(QMainWindow):
         self.request_connect.connect(self.worker.connect_device)
         self.request_disconnect.connect(self.worker.disconnect_device)
         self.request_send.connect(self.worker.send_batch)
+        self.request_stop_retries.connect(self.worker.stop_retries)
+        self.request_stop_retry.connect(self.worker.stop_retry)
         self.worker.connection_changed.connect(self.connection_changed)
         self.worker.events.connect(self.append_events)
         self.worker.error.connect(self.worker_error)
         self.worker.batch_finished.connect(self.batch_finished)
+        self.worker.retry_changed.connect(self.retry_changed)
         self.thread.start()
         load_error = None
         commands = [Command("示例：读取状态", "101", "01 00", "演示指令，请按设备协议修改"),
@@ -232,7 +303,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.search)
         command_layout.addLayout(toolbar)
         self.table = CommandTable()
-        self.table.setHorizontalHeaderLabels(["勾选", "指令名称", "CAN ID · HEX", "帧格式", "数据 · HEX", "备注", "周期 · ms", "操作"])
+        self.table.setHorizontalHeaderLabels(["勾选", "指令名称", "CAN ID · HEX", "帧格式", "数据 · HEX", "备注", "周期 · ms", "应答重发", "操作"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setDragEnabled(True)
@@ -245,7 +316,7 @@ class MainWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.verticalHeader().setDefaultSectionSize(42)
         self.table.horizontalHeader().setHighlightSections(False)
-        widths = [52, 180, 110, 90, 190, 260, 95, 80]
+        widths = [52, 160, 110, 90, 170, 160, 95, 145, 90]
         for column, width in enumerate(widths):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
@@ -257,6 +328,8 @@ class MainWindow(QMainWindow):
         sending.setSpacing(8)
         self.batch_button = self.button("发送勾选指令", self.send_checked, sending, "primary")
         self.periodic_button = self.button("开始周期发送", self.toggle_periodic, sending)
+        self.stop_retries_button = self.button("停止应答重发", self.stop_retries, sending)
+        self.stop_retries_button.setEnabled(False)
         self.scope_label = QLabel()
         self.scope_label.setObjectName("hint")
         sending.addWidget(self.scope_label)
@@ -265,9 +338,6 @@ class MainWindow(QMainWindow):
         self.periodic_status.setObjectName("periodicStatus")
         sending.addWidget(self.periodic_status)
         command_layout.addLayout(sending)
-        hint = QLabel("拖动整行调整顺序 · 双击单元格编辑 · ID 和数据均为十六进制")
-        hint.setObjectName("hint")
-        command_layout.addWidget(hint)
 
         logs_panel = QFrame()
         logs_panel.setObjectName("card")
@@ -602,6 +672,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已将 {len(rows)} 条指令移至“{target or '未分类'}”")
 
     def populate(self, commands):
+        self.stop_retries()
         previous = self._loading
         self._loading = True
         self.table.setRowCount(0)
@@ -617,6 +688,7 @@ class MainWindow(QMainWindow):
             for column, value in ((1, command.name), (2, command.can_id), (4, command.data), (5, command.note), (6, command.period_ms)):
                 self.table.setItem(row, column, QTableWidgetItem(value))
             self.table.item(row, 1).setData(Qt.ItemDataRole.UserRole, command.group)
+            self.table.item(row, 1).setData(REPLY_ROLE, {key: getattr(command, key) for key in REPLY_FIELDS})
             self.table.item(row, 1).setToolTip(f"分组：{command.group or '未分类'}")
             frame_type = QComboBox()
             frame_type.addItems(["标准帧", "扩展帧"])
@@ -628,7 +700,14 @@ class MainWindow(QMainWindow):
             send.setProperty("role", "tableAction")
             send.clicked.connect(lambda _checked=False, button=send: self.send_row(self.table.indexAt(button.pos()).row()))
             send.setEnabled(self._connected)
-            self.table.setCellWidget(row, 7, send)
+            self.table.setCellWidget(row, 8, send)
+            reply = QPushButton()
+            reply.setCursor(Qt.CursorShape.PointingHandCursor)
+            reply.setProperty("role", "tableAction")
+            reply.clicked.connect(lambda _checked=False, button=reply:
+                                  self.configure_reply(self.table.indexAt(button.pos()).row()))
+            self.table.setCellWidget(row, 7, reply)
+            self.update_reply_button(row)
         self._loading = previous
         self.refresh_group_tabs()
         self.filter_rows()
@@ -639,7 +718,24 @@ class MainWindow(QMainWindow):
                        extended=bool(self.table.cellWidget(row, 3).currentIndex()),
                        enabled=self.table.item(row, 0).checkState() == Qt.CheckState.Checked,
                        period_ms=self.table.item(row, 6).text(),
-                       group=self.table.item(row, 1).data(Qt.ItemDataRole.UserRole) or "")
+                       group=self.table.item(row, 1).data(Qt.ItemDataRole.UserRole) or "",
+                       **(self.table.item(row, 1).data(REPLY_ROLE) or {}))
+
+    def configure_reply(self, row):
+        if row < 0 or self.table.isRowHidden(row):
+            return
+        dialog = ReplyDialog(self.command(row), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.table.item(row, 1).setData(REPLY_ROLE, dialog.values())
+            self.update_reply_button(row)
+
+    def update_reply_button(self, row):
+        command = self.command(row)
+        button = self.table.cellWidget(row, 7)
+        button.setText(f"ID {command.reply_id} · 设置" if command.reply_enabled else "未启用 · 设置")
+        button.setToolTip(f"等待 {command.reply_timeout_ms} ms 后重发；最大发送 {command.reply_max_attempts} 次（0 为无限）；"
+                          f"应答数据：{command.reply_data or '任意'}" if command.reply_enabled else "设置收到应答后停止重发的条件")
+        self.table.cellWidget(row, 8).setToolTip("发送直到收到匹配应答" if command.reply_enabled else "发送一次")
 
     def commands(self):
         return [self.command(row) for row in range(self.table.rowCount())]
@@ -648,6 +744,7 @@ class MainWindow(QMainWindow):
         if self._loading:
             return
         self.stop_periodic()
+        self.stop_retries()
         self.save_timer.start()
         self.filter_rows()
 
@@ -736,12 +833,13 @@ class MainWindow(QMainWindow):
         self.batch_button.setEnabled(self._connected)
         self.periodic_button.setEnabled(self._connected)
         for row in range(self.table.rowCount()):
-            self.table.cellWidget(row, 7).setEnabled(self._connected)
+            self.table.cellWidget(row, 8).setEnabled(self._connected)
 
     def toggle_connection(self):
         self.connect_button.setEnabled(False)
         if self._connected:
             self.stop_periodic()
+            self.stop_retries()
             self.request_disconnect.emit()
         else:
             self._connecting = True
@@ -758,6 +856,7 @@ class MainWindow(QMainWindow):
         self.connection_status.setStyleSheet("color: #137c55;" if connected else "color: #677487;")
         if not connected:
             self.stop_periodic()
+            self.stop_retries()
         self.update_connection_controls()
         self.append_log(["", "系统", "", "", "", "", message])
         self.statusBar().showMessage(message)
@@ -783,8 +882,12 @@ class MainWindow(QMainWindow):
     def send_row(self, row):
         if row < 0 or not self._connected or self.table.isRowHidden(row):
             return
+        task = next((task for task in self._retry_tasks.values() if task["row"] == row), None)
+        if task:
+            self.stop_retry(task["token"])
+            return
         try:
-            if not self.submit(self.validated_items([row])):
+            if not self.submit_commands([row]):
                 self.statusBar().showMessage("上一批指令仍在发送，请稍后重试")
         except ValueError as exc:
             QMessageBox.warning(self, "指令格式错误", str(exc))
@@ -799,10 +902,42 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("请先勾选需要发送的指令")
             return
         try:
-            if not self.submit(self.validated_items(rows)):
+            if not self.submit_commands(rows):
                 self.statusBar().showMessage("上一批指令仍在发送，请稍后重试")
         except ValueError as exc:
             QMessageBox.warning(self, "指令格式错误", str(exc))
+
+    def submit_commands(self, rows):
+        if not self._connected or self._send_pending:
+            return False
+        items = self.validated_items(rows)
+        rules = [task["policy"].rule for task in self._retry_tasks.values()]
+        prepared = []
+        for row, (name, frame) in zip(rows, items):
+            try:
+                policy = self.command(row).reply_policy()
+                if policy and any(task["row"] == row for task in self._retry_tasks.values()):
+                    raise ValueError("该指令正在等待应答，请先停止")
+                if policy and any(policy.rule.overlaps(rule) for rule in rules):
+                    raise ValueError("应答条件与其他指令重叠，请使用不同 ID 或数据区分，或逐条发送")
+                if policy:
+                    rules.append(policy.rule)
+                prepared.append((row, name, frame, policy))
+            except ValueError as exc:
+                self.table.selectRow(row)
+                raise ValueError(f"第 {row + 1} 行 · {name}：{exc}") from exc
+        if any(policy for _, _, _, policy in prepared):
+            self.stop_periodic()
+        requests = []
+        for row, name, frame, policy in prepared:
+            token = 0
+            if policy:
+                self._retry_token += 1
+                token = self._retry_token
+                self._retry_tasks[token] = dict(token=token, row=row, name=name, policy=policy, attempts=0)
+            requests.append(SendRequest(name, frame, token, policy))
+        self.update_retry_controls()
+        return self.submit(requests)
 
     def toggle_periodic(self):
         if self.periodic_timer.isActive():
@@ -812,6 +947,10 @@ class MainWindow(QMainWindow):
             return
         rows = self.checked_rows()
         try:
+            if self._retry_tasks:
+                raise ValueError("请先停止正在等待应答的任务，再启动周期发送")
+            if any(self.command(row).reply_enabled for row in rows):
+                raise ValueError("勾选指令已启用应答重发，请点击“发送勾选指令”；持续周期发送需先关闭应答重发设置")
             items = self.validated_items(rows)
             now = time.monotonic()
             jobs = []
@@ -855,8 +994,46 @@ class MainWindow(QMainWindow):
 
     def worker_error(self, message):
         self.stop_periodic()
+        self.stop_retries()
         self.append_log(["", "错误", "", "", "", "", message])
         self.statusBar().showMessage(message)
+
+    def update_retry_controls(self):
+        by_row = {task["row"]: task for task in self._retry_tasks.values()}
+        for row in range(self.table.rowCount()):
+            button = self.table.cellWidget(row, 8)
+            if button is not None:
+                task = by_row.get(row)
+                button.setText(f"停止 ({task['attempts']})" if task else "发送")
+        self.stop_retries_button.setEnabled(bool(self._retry_tasks))
+
+    def retry_changed(self, token, state, attempts, message):
+        task = self._retry_tasks.get(token)
+        if task is None:
+            return
+        task["attempts"] = attempts
+        if state != "waiting":
+            del self._retry_tasks[token]
+            self.append_log(["", "错误" if state == "failed" else "系统", "", "", "", "", message])
+            self.statusBar().showMessage(message)
+        self.update_retry_controls()
+
+    def stop_retry(self, token):
+        task = self._retry_tasks.pop(token)
+        self.request_stop_retry.emit(token)
+        message = f"{task['name']}：已停止应答重发"
+        self.append_log(["", "系统", "", "", "", "", message])
+        self.update_retry_controls()
+
+    def stop_retries(self):
+        if not self._retry_tasks:
+            return
+        count = len(self._retry_tasks)
+        self._retry_tasks.clear()
+        self.request_stop_retries.emit()
+        message = f"已停止 {count} 条指令的应答重发"
+        self.append_log(["", "系统", "", "", "", "", message])
+        self.update_retry_controls()
 
     def append_events(self, events):
         for stamp, direction, frame, name, remote in events:
@@ -961,6 +1138,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.stop_periodic()
+        self.stop_retries()
         self.save_timer.stop()
         self.save()
         QMetaObject.invokeMethod(self.worker, "disconnect_device", Qt.ConnectionType.BlockingQueuedConnection)

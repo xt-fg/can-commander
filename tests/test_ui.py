@@ -10,13 +10,24 @@ from unittest.mock import patch
 from PySide6.QtCore import QItemSelectionModel, QMimeData, QPointF, Qt
 from PySide6.QtGui import QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QFileDialog, QInputDialog, QMessageBox
 
 from can_tool.models import Command
+from can_tool.backends import SimulatedBackend
 from can_tool.bridge import BridgeBackend
 from can_tool.sdk_paths import PYTHON32
 from can_tool.storage import read_document, write_document
-from can_tool.ui import MainWindow
+from can_tool.ui import MainWindow, ReplyDialog
+
+
+class ControlledBackend(SimulatedBackend):
+    """Accepts TX, with RX explicitly injected by the test."""
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def send(self, frame):
+        self.sent.append(frame)
 
 
 class UITests(unittest.TestCase):
@@ -232,7 +243,7 @@ class UITests(unittest.TestCase):
         window.table.item(1, 2).setText("1ABCDE")
         window.table.cellWidget(1, 3).setCurrentIndex(1)
         self.connect_simulation()
-        window.table.cellWidget(1, 7).click()
+        window.table.cellWidget(1, 8).click()
         self.wait_until(lambda: window.tx_count == 1 and window.rx_count == 1)
         tx = next(row for row in range(window.logs.rowCount()) if window.logs.item(row, 1).text() == "TX")
         self.assertEqual(window.logs.item(tx, 2).text(), "001ABCDE")
@@ -321,6 +332,122 @@ class UITests(unittest.TestCase):
             window.export_commands()
         self.assertEqual(read_document(export)[0], window.commands())
 
+    def test_reply_settings_dialog_copy_reorder_and_reopen_preserve_configuration(self):
+        window = self.window
+        dialog = ReplyDialog(window.command(0), window)
+        dialog.enabled.setChecked(True)
+        dialog.reply_id.setText("201")
+        dialog.data.setText("01 ??")
+        dialog.timeout.setText("200")
+        dialog.maximum.setText("0")
+        dialog.validate_and_accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        with patch.object(ReplyDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+                patch.object(ReplyDialog, "values", return_value=dialog.values()):
+            window.table.cellWidget(0, 7).click()
+        self.assertTrue(window.command(0).reply_enabled)
+        self.assertIn("201", window.table.cellWidget(0, 7).text())
+        window.table.selectRow(0)
+        window.copy_command()
+        self.assertEqual(window.command(1).reply_policy(), window.command(0).reply_policy())
+        window.move_command(1, 2)
+        self.assertEqual(window.command(2).reply_data, "01 ??")
+        window.close()
+        self.window = MainWindow(Path(self.directory.name))
+        self.assertEqual(self.window.command(2).reply_timeout_ms, "200")
+        self.assertFalse(self.window._retry_tasks)
+
+    def test_simulated_matching_echo_stops_after_one_transmission(self):
+        window = self.window
+        window.populate([Command(reply_enabled=True, reply_id="100", reply_data="00", reply_timeout_ms="100")])
+        self.connect_simulation()
+        window.table.cellWidget(0, 8).click()
+        self.wait_until(lambda: window.tx_count == 1 and not window._retry_tasks)
+        QTest.qWait(150)
+        self.assertEqual(window.tx_count, 1)
+        self.assertTrue(any("收到匹配应答" in window.logs.item(row, 6).text()
+                            for row in range(window.logs.rowCount())))
+        self.assertEqual(window.table.cellWidget(0, 8).text(), "发送")
+        self.assertFalse(window.stop_retries_button.isEnabled())
+
+    def test_retry_waits_for_specific_response_and_stops_without_extra_send(self):
+        from can_tool.models import Frame
+        window = self.window
+        backend = ControlledBackend()
+        window.populate([Command(reply_enabled=True, reply_id="201", reply_data="01 ??", reply_timeout_ms="60")])
+        with patch("can_tool.worker.create_backend", return_value=backend):
+            self.connect_simulation()
+        window.send_row(0)
+        self.wait_until(lambda: window.tx_count >= 2)
+        backend.pending.append((Frame(0x201, b"\x02\x77"), False))
+        self.wait_until(lambda: window.rx_count == 1)
+        self.assertTrue(window._retry_tasks)
+        self.assertIn("停止", window.table.cellWidget(0, 8).text())
+        backend.pending.append((Frame(0x201, b"\x01\x77"), False))
+        self.wait_until(lambda: not window._retry_tasks)
+        sent = len(backend.sent)
+        QTest.qWait(120)
+        self.assertEqual(len(backend.sent), sent)
+
+    def test_retry_survives_tab_switch_and_stops_on_edit_manual_stop_and_disconnect(self):
+        window = self.window
+        backend = ControlledBackend()
+        window.populate([Command(group="接口板", reply_enabled=True, reply_id="201", reply_timeout_ms="50"),
+                         Command(group="GPU", reply_enabled=True, reply_id="202", reply_timeout_ms="50")])
+        self.select_group("接口板")
+        with patch("can_tool.worker.create_backend", return_value=backend):
+            self.connect_simulation()
+        window.send_row(0)
+        self.wait_until(lambda: window.tx_count >= 2)
+        self.select_group("GPU")
+        self.assertTrue(window._retry_tasks)
+        window.stop_retries_button.click()
+        self.wait_until(lambda: not window.worker.retry_jobs)
+        stopped = len(backend.sent)
+        QTest.qWait(100)
+        self.assertEqual(len(backend.sent), stopped)
+        window.send_row(1)
+        self.wait_until(lambda: bool(window.worker.retry_jobs))
+        window.table.cellWidget(1, 8).click()
+        self.wait_until(lambda: not window.worker.retry_jobs)
+        self.assertFalse(window._retry_tasks)
+        window.send_row(1)
+        self.wait_until(lambda: bool(window.worker.retry_jobs))
+        window.table.item(1, 5).setText("编辑时停止")
+        self.wait_until(lambda: not window.worker.retry_jobs)
+        window.send_row(1)
+        self.wait_until(lambda: bool(window.worker.retry_jobs))
+        window.connect_button.click()
+        self.wait_until(lambda: not window._connected)
+        self.assertFalse(window._retry_tasks)
+        self.assertFalse(window.worker.retry_jobs)
+
+    def test_overlapping_reply_rules_and_periodic_mode_are_rejected_before_send(self):
+        window = self.window
+        window.populate([Command(reply_enabled=True, reply_id="201"), Command(reply_enabled=True, reply_id="201")])
+        self.connect_simulation()
+        with patch.object(QMessageBox, "warning") as warning:
+            window.send_checked()
+            warning.assert_called_once()
+        self.assertEqual(window.tx_count, 0)
+        self.assertFalse(window._retry_tasks)
+        with patch.object(QMessageBox, "warning") as warning:
+            window.toggle_periodic()
+            warning.assert_called_once()
+        self.assertFalse(window.periodic_timer.isActive())
+
+    @unittest.skipUnless(os.name == "nt" and PYTHON32.is_file(), "Requires 32-bit helper runtime")
+    def test_reply_matching_works_through_32_bit_bridge(self):
+        window = self.window
+        backend = BridgeBackend(simulation=True)
+        window.populate([Command(reply_enabled=True, reply_id="100", reply_data="??", reply_timeout_ms="150")])
+        with patch("can_tool.worker.create_backend", return_value=backend):
+            self.connect_simulation()
+        window.send_checked()
+        self.wait_until(lambda: window.tx_count == 1 and not window._retry_tasks)
+        self.assertTrue(any("收到匹配应答" in window.logs.item(row, 6).text()
+                            for row in range(window.logs.rowCount())))
+
     def test_corrupt_startup_document_is_not_overwritten(self):
         self.window.close()
         path = Path(self.directory.name) / "commands.json"
@@ -343,7 +470,7 @@ class UITests(unittest.TestCase):
             self.wait_until(lambda: window._connected)
         self.assertIn("32 位通信进程", window.connection_status.text())
         process = backend.process
-        window.table.cellWidget(0, 7).click()
+        window.table.cellWidget(0, 8).click()
         self.wait_until(lambda: window.tx_count == 1 and window.rx_count == 1)
         window.table.item(0, 6).setText("30")
         window.periodic_button.click()

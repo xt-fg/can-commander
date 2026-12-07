@@ -42,7 +42,7 @@ def run_self_test(app, report_path, data_dir):
             window.show()
             window.connect_button.click()
             wait_until(lambda: window._connected)
-            window.table.cellWidget(0, 7).click()
+            window.table.cellWidget(0, 8).click()
             wait_until(lambda: window.tx_count == 1 and window.rx_count == 1)
             report["checks"]["gui_simulation"] = {"tx": window.tx_count, "rx": window.rx_count}
             window.close()
